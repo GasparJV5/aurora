@@ -64,22 +64,26 @@ erDiagram
 
 ```text
 aurora/
-├── app.py                              # Aplicação Flask, API REST, SVG dinâmico e exportação CSV
-├── db_engine.py                        # Motor SQLite local (DDL, Trigger, Views e Seeds Recife/RMR)
+├── app.py                              # Aplicação Flask v2.1 (Auth RBAC, CSRF, Silvestres, Rede Social, SQL)
+├── security.py                         # Hash scrypt, throttle de login, validação binária de imagem e CSV-safe
+├── db_engine.py                        # Motor SQLite local (DDL, Migrations v2.1, Trigger, Views e Seeds)
 ├── start_server.py                     # Servidor Waitress pronto para uso local (porta 5080)
 ├── seed_demo.py                        # Utilitário CLI para popular/resetar banco de demonstração
 ├── INICIAR_AURORA.bat                  # Atalho de execução rápida no Windows
 ├── templates/
-│   └── index.html                      # Interface web mobile-first (5 módulos integrados)
+│   └── index.html                      # Interface Noite Boreal (Login, Tinder Cães/Gatos, Mapa, Rede Social Pet)
 ├── static/
-│   ├── css/style.css                   # Design responsivo AuroraPet
-│   └── js/app.js                       # Gestos swipe Tinder, Mapa Leaflet e integração REST
+│   ├── img/logo-aurorapet.svg          # Logo vetorial oficial (patinha com Aurora Boreal)
+│   ├── vendor/leaflet/                 # Biblioteca Leaflet 1.9.4 hospedada localmente (CSP self)
+│   ├── css/style.css                   # Tema escuro Aurora Boreal com alto contraste (WCAG AA)
+│   └── js/app.js                       # Gestos swipe, Mapa multicamada, Perfil Social do Pet e SQL Explorer
 ├── sql/                                # Pacote Oficial MySQL 8.0 (Engenharia de Banco de Dados)
 │   ├── 01_schema.sql                   # DDL original coerente com o DER (7 entidades + índices)
 │   ├── 02_views_triggers.sql           # Trigger trg_atualiza_historico_doador + Views Parte 3
 │   ├── 03_seeds.sql                    # Massa operacional base (57 registros contextualizados)
 │   ├── 04_consultas_impacto.sql        # As 15 consultas analíticas oficiais de impacto social
-│   └── 05_evolucao_ecossistema_v2.sql  # Expansão relacional v2 (ONGs, Rua, Vacinas, Matches, Mural)
+│   ├── 05_evolucao_ecossistema_v2.sql  # Expansão relacional v2 (ONGs, Rua, Vacinas, Matches, Mural)
+│   └── 06_evolucao_login_rastreabilidade_v21.sql # Login RBAC, Órgãos Ambientais, Campanhas/ONG e Rastreabilidade
 ├── docs/                               # Documentação Acadêmica & Modelagem Conceitual/Lógica/Física
 │   ├── Projeto-AuroraPet-conforme-modelo.pdf
 │   ├── Projeto-AuroraPet-Modelagem-de-Banco-de-Dados.pdf

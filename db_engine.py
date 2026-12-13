@@ -1,7 +1,10 @@
 import math
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
+
+import security as sec
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB_PATH = os.environ.get("AURORA_DB_PATH", os.path.join(BASE_DIR, "aurora.db"))
@@ -223,6 +226,42 @@ CREATE TABLE IF NOT EXISTS Relato_Saude_Emocional (
     status_publicacao TEXT NOT NULL DEFAULT 'Espaço Preparado'
 );
 
+-- v2.1: contas de acesso (Cidadão/Adotante e ONG), órgãos ambientais e curtidas únicas
+CREATE TABLE IF NOT EXISTS Usuario (
+    id_usuario INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    senha_hash TEXT NOT NULL,
+    tipo TEXT NOT NULL CHECK (tipo IN ('CIDADAO', 'ONG')),
+    id_ong INTEGER NULL,
+    ativo INTEGER NOT NULL DEFAULT 1,
+    criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (id_ong) REFERENCES Ong(id_ong) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS Orgao_Ambiental (
+    id_orgao INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome TEXT NOT NULL,
+    sigla TEXT NOT NULL,
+    telefone TEXT NOT NULL,
+    endereco TEXT NOT NULL,
+    cidade TEXT NOT NULL DEFAULT 'Recife - PE',
+    latitude REAL NOT NULL,
+    longitude REAL NOT NULL,
+    cobertura TEXT NOT NULL,
+    atribuicao TEXT NOT NULL,
+    site TEXT,
+    observacao TEXT
+);
+
+CREATE TABLE IF NOT EXISTS Mural_Curtida (
+    id_postagem INTEGER NOT NULL,
+    id_usuario INTEGER NOT NULL,
+    PRIMARY KEY (id_postagem, id_usuario),
+    FOREIGN KEY (id_postagem) REFERENCES Mural_Postagem(id_postagem) ON DELETE CASCADE,
+    FOREIGN KEY (id_usuario) REFERENCES Usuario(id_usuario) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_pet_status_busca ON Pet(status_adocao, especie);
 CREATE INDEX IF NOT EXISTS idx_doacao_cronologia ON Doacao(data_doacao);
 CREATE INDEX IF NOT EXISTS idx_cuidado_pet_data ON Cuidado_Pet(data_atendimento);
@@ -257,16 +296,6 @@ SELECT
 FROM Pet p
 GROUP BY p.especie, p.status_adocao;
 
-CREATE VIEW IF NOT EXISTS vw_mapa_pontos_rua_por_bairro AS
-SELECT
-    s.bairro,
-    s.cidade,
-    COUNT(*) AS total_sinalizacoes,
-    SUM(CASE WHEN s.status_resgate <> 'Recolhido pela ONG' THEN 1 ELSE 0 END) AS aguardando_resgate,
-    SUM(CASE WHEN s.status_resgate = 'Recolhido pela ONG' THEN 1 ELSE 0 END) AS acolhidos_por_ong
-FROM Sinalizacao_Rua s
-GROUP BY s.bairro, s.cidade;
-
 CREATE VIEW IF NOT EXISTS vw_lotacao_ongs AS
 SELECT
     o.id_ong,
@@ -282,9 +311,323 @@ FROM Ong o;
 """
 
 
+# Evolução v2.1 (espelha sql/06_evolucao_login_rastreabilidade_v21.sql no MySQL):
+# colunas acrescentadas sobre o modelo v2 sem perder dados já existentes.
+MIGRATIONS = [
+    ("Campanha", "id_ong", "INTEGER REFERENCES Ong(id_ong) ON DELETE SET NULL"),
+    ("Doacao", "id_ong", "INTEGER REFERENCES Ong(id_ong) ON DELETE SET NULL"),
+    ("Pet", "categoria", "TEXT NOT NULL DEFAULT 'DOMESTICO'"),
+    ("Pet", "id_usuario_tutor", "INTEGER REFERENCES Usuario(id_usuario) ON DELETE SET NULL"),
+    ("Sinalizacao_Rua", "id_usuario", "INTEGER REFERENCES Usuario(id_usuario) ON DELETE SET NULL"),
+    ("Sinalizacao_Rua", "categoria", "TEXT NOT NULL DEFAULT 'DOMESTICO'"),
+    (
+        "Sinalizacao_Rua",
+        "id_orgao_sugerido",
+        "INTEGER REFERENCES Orgao_Ambiental(id_orgao) ON DELETE SET NULL",
+    ),
+    ("Interesse_Adocao", "id_usuario", "INTEGER REFERENCES Usuario(id_usuario) ON DELETE SET NULL"),
+    ("Mural_Postagem", "id_usuario", "INTEGER REFERENCES Usuario(id_usuario) ON DELETE SET NULL"),
+    ("Mural_Postagem", "publicado_como", "TEXT NOT NULL DEFAULT 'USUARIO'"),
+]
+
+VIEWS_SQL = """
+DROP VIEW IF EXISTS vw_mapa_pontos_rua_por_bairro;
+CREATE VIEW vw_mapa_pontos_rua_por_bairro AS
+SELECT
+    s.bairro,
+    s.cidade,
+    COUNT(*) AS total_sinalizacoes,
+    SUM(CASE WHEN s.status_resgate NOT IN ('Recolhido pela ONG', 'Resgatado por Órgão Ambiental')
+             THEN 1 ELSE 0 END) AS aguardando_resgate,
+    SUM(CASE WHEN s.status_resgate = 'Recolhido pela ONG' THEN 1 ELSE 0 END) AS acolhidos_por_ong,
+    SUM(CASE WHEN p.status_adocao = 'Adotado' THEN 1 ELSE 0 END) AS adotados,
+    SUM(CASE WHEN s.categoria = 'SILVESTRE' THEN 1 ELSE 0 END) AS silvestres
+FROM Sinalizacao_Rua s
+JOIN Pet p ON p.id_pet = s.id_pet
+GROUP BY s.bairro, s.cidade;
+
+DROP VIEW IF EXISTS vw_campanhas_por_ong;
+CREATE VIEW vw_campanhas_por_ong AS
+SELECT
+    c.id_campanha,
+    c.titulo,
+    c.status_campanha,
+    c.id_ong,
+    o.nome AS ong_nome,
+    c.meta_financeira,
+    ROUND(COALESCE(SUM(d.valor), 0.00), 2) AS total_arrecadado,
+    ROUND(COALESCE(SUM(d.valor), 0.00) / c.meta_financeira * 100.0, 1) AS percentual_meta
+FROM Campanha c
+LEFT JOIN Ong o ON o.id_ong = c.id_ong
+LEFT JOIN Doacao d ON d.id_campanha = c.id_campanha
+GROUP BY c.id_campanha, c.titulo, c.status_campanha, c.id_ong, o.nome, c.meta_financeira;
+
+DROP VIEW IF EXISTS vw_rastreabilidade_pet;
+CREATE VIEW vw_rastreabilidade_pet AS
+SELECT
+    p.id_pet,
+    p.nome AS pet,
+    p.categoria,
+    p.especie,
+    p.origem_cadastro,
+    s.bairro AS bairro_origem,
+    SUBSTR(s.reportado_por, 1, INSTR(s.reportado_por || ' ', ' ') - 1) AS sinalizado_por,
+    o.nome AS ong_responsavel,
+    oa.sigla AS orgao_acionado,
+    SUBSTR(COALESCE(u.nome, a.nome_completo), 1,
+           INSTR(COALESCE(u.nome, a.nome_completo) || ' ', ' ') - 1) AS tutor_atual,
+    p.status_adocao
+FROM Pet p
+LEFT JOIN Sinalizacao_Rua s
+       ON s.id_sinalizacao = (SELECT MAX(id_sinalizacao) FROM Sinalizacao_Rua WHERE id_pet = p.id_pet)
+LEFT JOIN Ong o ON o.id_ong = p.id_ong
+LEFT JOIN Orgao_Ambiental oa ON oa.id_orgao = s.id_orgao_sugerido
+LEFT JOIN Adotante a ON a.id_adotante = p.id_adotante
+LEFT JOIN Usuario u ON u.id_usuario = p.id_usuario_tutor;
+"""
+
+
+def _ensure_column(conn, table, column, ddl):
+    cols = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db(db_path=None):
     with get_db(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        for table, column, ddl in MIGRATIONS:
+            _ensure_column(conn, table, column, ddl)
+        conn.executescript(VIEWS_SQL)
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pet_categoria ON Pet(categoria, status_adocao);
+            CREATE INDEX IF NOT EXISTS idx_sinalizacao_categoria ON Sinalizacao_Rua(categoria, status_resgate);
+            CREATE INDEX IF NOT EXISTS idx_campanha_ong ON Campanha(id_ong);
+            """
+        )
+
+
+DEMO_CAMPANHA_ONG = {1: 1, 2: 2, 3: 2, 4: 1, 5: 3, 6: 4}
+
+
+def _seed_v21(conn):
+    """Dados de demonstração da v2.1 (idempotente): contas, órgãos, vínculos e rastreabilidade."""
+    if conn.execute("SELECT COUNT(*) AS c FROM Orgao_Ambiental").fetchone()["c"] == 0:
+        conn.executemany(
+            """
+            INSERT INTO Orgao_Ambiental (
+                id_orgao, nome, sigla, telefone, endereco, cidade, latitude, longitude,
+                cobertura, atribuicao, site, observacao
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    1, "Polícia Militar Ambiental — CIPOMA (PMPE)", "CIPOMA", "190",
+                    "Acione pelo 190 — a guarnição é direcionada ao local", "Recife - PE",
+                    -8.0476, -34.8770, "Pernambuco",
+                    "Resgate e proteção de fauna silvestre, combate a maus-tratos e crimes ambientais",
+                    None, "Ligue 190 e informe que se trata de fauna silvestre em risco.",
+                ),
+                (
+                    2, "Corpo de Bombeiros Militar de PE — Resgate de animais", "CBMPE", "193",
+                    "Acione pelo 193 — a equipe é enviada ao local", "Recife - PE",
+                    -8.0630, -34.8713, "Pernambuco",
+                    "Captura e resgate de animais silvestres em área urbana (serpentes, aves em risco) e animais em perigo",
+                    None, "Indicado para serpentes, animais presos ou risco imediato a pessoas.",
+                ),
+                (
+                    3, "IBAMA — Linha Verde", "IBAMA", "0800 061 8080",
+                    "Atendimento telefônico nacional", "Recife - PE",
+                    -8.0522, -34.8947, "Nacional",
+                    "Denúncias e orientações sobre fauna silvestre, tráfico de animais e crimes ambientais",
+                    "https://www.gov.br/ibama", "Canal nacional de denúncias ambientais.",
+                ),
+                (
+                    4, "CPRH — Agência Estadual de Meio Ambiente", "CPRH", "Canal oficial: cprh.pe.gov.br",
+                    "Consulte o site oficial para unidades e canais de denúncia", "Recife - PE",
+                    -8.0599, -34.8803, "Pernambuco",
+                    "Fiscalização ambiental e orientação sobre fauna silvestre no estado",
+                    "https://www.cprh.pe.gov.br", "Confirme no site oficial o canal mais atual para fauna.",
+                ),
+            ],
+        )
+
+    if conn.execute("SELECT COUNT(*) AS c FROM Usuario").fetchone()["c"] == 0:
+        contas = [
+            (1, "ONG AuroraPet — Sede Recife", "ong1@demo.aurorapet.org", "ONG", 1),
+            (2, "Abrigo Patinhas de Olinda", "ong2@demo.aurorapet.org", "ONG", 2),
+            (3, "Instituto Vida Animal Sul", "ong3@demo.aurorapet.org", "ONG", 3),
+            (4, "Refúgio São Francisco Norte", "ong4@demo.aurorapet.org", "ONG", 4),
+            (5, "Mariana Souza Santos", "adotante@demo.aurorapet.org", "CIDADAO", None),
+            (6, "Fernanda Albuquerque", "cidadao@demo.aurorapet.org", "CIDADAO", None),
+        ]
+        for id_usuario, nome, email, tipo, id_ong in contas:
+            # Senha aleatória descartada: contas demo só entram pelo botão de acesso demonstração.
+            conn.execute(
+                "INSERT INTO Usuario (id_usuario, nome, email, senha_hash, tipo, id_ong) VALUES (?, ?, ?, ?, ?, ?)",
+                (id_usuario, nome, email, sec.hash_password(secrets.token_urlsafe(24)), tipo, id_ong),
+            )
+
+    # Campanhas e doações passam a pertencer a uma ONG
+    for id_campanha, id_ong in DEMO_CAMPANHA_ONG.items():
+        conn.execute(
+            "UPDATE Campanha SET id_ong = ? WHERE id_campanha = ? AND id_ong IS NULL",
+            (id_ong, id_campanha),
+        )
+    conn.execute(
+        """
+        UPDATE Doacao
+           SET id_ong = (SELECT c.id_ong FROM Campanha c WHERE c.id_campanha = Doacao.id_campanha)
+         WHERE id_ong IS NULL AND id_campanha IS NOT NULL
+        """
+    )
+    conn.execute("UPDATE Doacao SET id_ong = 1 WHERE id_ong IS NULL AND id_campanha IS NULL")
+
+    # Vínculos de conta demo (tutor e sinalizador)
+    conn.execute(
+        """
+        UPDATE Pet SET id_usuario_tutor = 5
+         WHERE id_pet = 8 AND id_usuario_tutor IS NULL
+           AND EXISTS (SELECT 1 FROM Usuario WHERE id_usuario = 5)
+        """
+    )
+    conn.execute(
+        """
+        UPDATE Sinalizacao_Rua SET id_usuario = 6
+         WHERE id_sinalizacao = 1 AND id_usuario IS NULL
+           AND EXISTS (SELECT 1 FROM Usuario WHERE id_usuario = 6)
+        """
+    )
+
+    # Origem de resgate dos pets já adotados (pontos "Adotados" no mapa)
+    origens = [
+        (5, 3, "Paulo Henrique Lima", "Piedade", "Jaboatão dos Guararapes - PE",
+         "Av. Bernardo Vieira de Melo, próximo ao posto", -8.1752, -34.9175,
+         "Abandonado adulto dócil", "2026-04-05 09:10:00"),
+        (8, 2, "Luciana Barros", "Casa Caiada", "Olinda - PE",
+         "Rua do Sol, próximo à praça", -7.9981, -34.8402,
+         "Filhote desacompanhado", "2026-05-11 17:30:00"),
+        (11, 1, "Rodrigo Tavares", "Santo Amaro", "Recife - PE",
+         "Av. Cruz Cabugá, em frente ao mercado", -8.0412, -34.8788,
+         "Fêmea abandonada em caixa", "2026-06-02 08:05:00"),
+        (3, 2, "Sandra Cavalcanti", "Varadouro", "Olinda - PE",
+         "Rua Bispo Coutinho, próximo ao Alto da Sé", -8.0136, -34.8515,
+         "Filhote magro", "2026-03-01 11:40:00"),
+    ]
+    for (id_pet, id_ong, quem, bairro, cidade, ref, lat, lng, cond, quando) in origens:
+        pet_existe = conn.execute("SELECT 1 FROM Pet WHERE id_pet = ?", (id_pet,)).fetchone()
+        ja_tem = conn.execute("SELECT 1 FROM Sinalizacao_Rua WHERE id_pet = ?", (id_pet,)).fetchone()
+        if pet_existe and not ja_tem:
+            conn.execute(
+                """
+                INSERT INTO Sinalizacao_Rua (
+                    id_pet, id_ong_sugerida, reportado_por, bairro, cidade, endereco_referencia,
+                    latitude, longitude, condicao_aparente, foto_url, solicitar_resgate,
+                    status_resgate, criado_em, categoria
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Recolhido pela ONG', ?, 'DOMESTICO')
+                """,
+                (id_pet, id_ong, quem, bairro, cidade, ref, lat, lng, cond,
+                 f"/api/ilustracao-pet/{id_pet}.svg", quando),
+            )
+
+    # Fauna silvestre de demonstração
+    silvestres = [
+        ("SILV-DEMO-0001", "Sagui — Dois Irmãos", "Primata (sagui/macaco)", "2026-06-09",
+         "Avistado em árvore • Aparenta bom estado", "Encaminhado a Órgão Ambiental",
+         "Primata silvestre", 1, "Dois Irmãos", "Mata ao lado da Av. Dois Irmãos",
+         -8.0178, -34.9500, "Silvestre • Primata em árvore", "Órgão Ambiental Acionado",
+         "2026-06-09 10:20:00"),
+        ("SILV-DEMO-0002", "Jiboia — Casa Forte", "Réptil (cobra/jabuti/iguana)", "2026-06-05",
+         "Serpente no quintal • Sem lesões aparentes", "Resgatado por Órgão Ambiental",
+         "Serpente não peçonhenta (identificação pelo órgão)", 2, "Casa Forte",
+         "Quintal de residência na Rua Dr. Carlos Chagas",
+         -8.0345, -34.9186, "Silvestre • Serpente em residência", "Resgatado por Órgão Ambiental",
+         "2026-06-05 15:45:00"),
+    ]
+    pet_silvestre_ids = {}
+    for (reg, nome, especie, data_res, saude, status, raca, id_orgao, bairro, ref, lat, lng,
+         cond, status_sin, quando) in silvestres:
+        existente = conn.execute(
+            "SELECT id_pet FROM Pet WHERE microchip_registro = ?", (reg,)
+        ).fetchone()
+        if existente:
+            pet_silvestre_ids[reg] = existente["id_pet"]
+            continue
+        cur = conn.execute(
+            """
+            INSERT INTO Pet (
+                nome, especie, data_resgate, status_saude, status_adocao, porte, sexo,
+                idade_estimada, raca, castrado, microchip_registro, temperamento,
+                perfil_emocional, historia, origem_cadastro, categoria
+            ) VALUES (?, ?, ?, ?, ?, 'Pequeno', 'Não informado', 'A avaliar', ?, 0, ?,
+                      'Silvestre — não manusear', 'Não se aplica (fauna silvestre)', ?, 'RUA', 'SILVESTRE')
+            """,
+            (nome, especie, data_res, saude, status, raca, reg,
+             f"Registro cidadão em {bairro}. Fauna silvestre não é adotável: o caso é encaminhado ao órgão competente."),
+        )
+        id_pet = cur.lastrowid
+        pet_silvestre_ids[reg] = id_pet
+        conn.execute(
+            "UPDATE Pet SET foto_url = ? WHERE id_pet = ?",
+            (f"/api/ilustracao-pet/{id_pet}.svg", id_pet),
+        )
+        conn.execute(
+            """
+            INSERT INTO Sinalizacao_Rua (
+                id_pet, id_ong_sugerida, id_usuario, reportado_por, bairro, cidade,
+                endereco_referencia, latitude, longitude, condicao_aparente, foto_url,
+                solicitar_resgate, status_resgate, criado_em, categoria, id_orgao_sugerido
+            ) VALUES (?, NULL, 6, 'Fernanda Albuquerque', ?, 'Recife - PE', ?, ?, ?, ?, ?, 1, ?, ?,
+                      'SILVESTRE', ?)
+            """,
+            (id_pet, bairro, ref, lat, lng, cond, f"/api/ilustracao-pet/{id_pet}.svg",
+             status_sin, quando, id_orgao),
+        )
+
+    # Mini rede social: postagens "como pet" e vínculo de autoria
+    conn.execute(
+        "UPDATE Mural_Postagem SET publicado_como = 'ONG' WHERE autor_tipo = 'ONG' AND publicado_como = 'USUARIO'"
+    )
+
+    def _post(legenda, id_pet, id_usuario, id_ong, autor_nome, autor_tipo, como, curtidas, quando):
+        if id_pet is None:
+            return None
+        if not conn.execute("SELECT 1 FROM Pet WHERE id_pet = ?", (id_pet,)).fetchone():
+            return None
+        if conn.execute("SELECT 1 FROM Mural_Postagem WHERE legenda = ?", (legenda,)).fetchone():
+            return None
+        cur = conn.execute(
+            """
+            INSERT INTO Mural_Postagem (
+                id_ong, id_pet, id_usuario, autor_nome, autor_tipo, publicado_como,
+                legenda, foto_url, curtidas, criado_em
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (id_ong, id_pet, id_usuario, autor_nome, autor_tipo, como, legenda,
+             f"/api/ilustracao-pet/{id_pet}.svg", curtidas, quando),
+        )
+        return cur.lastrowid
+
+    post_tigrinho = _post(
+        "Primeira semana de casa nova! Tomei meu reforço de vacina e já durmo nos pés da cama. 😸",
+        8, 5, None, "Tigrinho", "Pet", "PET", 12, "2026-06-13 08:15:00",
+    )
+    if post_tigrinho:
+        conn.execute(
+            "INSERT INTO Mural_Comentario (id_postagem, autor_nome, autor_tipo, texto, criado_em) VALUES (?, ?, ?, ?, ?)",
+            (post_tigrinho, "Abrigo Patinhas de Olinda", "ONG",
+             "Que alegria te ver tão bem, Tigrinho! Obrigado pela adoção responsável.", "2026-06-13 09:02:00"),
+        )
+    _post(
+        "Hoje foi dia de passeio no parque com a equipe! Sigo sereno, esperando a visita de quem vai ser meu humano. 🐶💚",
+        1, 1, 1, "Caramelo", "Pet", "PET", 18, "2026-06-12 16:40:00",
+    )
+    jiboia = pet_silvestre_ids.get("SILV-DEMO-0002")
+    _post(
+        "Obrigada à equipe do órgão ambiental que veio rápido buscar a jiboia aqui em casa. Ela foi solta em área adequada!",
+        jiboia, 6, None, "Fernanda Albuquerque", "Cidadão", "USUARIO", 9, "2026-06-05 19:10:00",
+    )
 
 
 def seed_demo_data(db_path=None, force=False):
@@ -292,11 +635,13 @@ def seed_demo_data(db_path=None, force=False):
     with get_db(db_path) as conn:
         existing = conn.execute("SELECT COUNT(*) AS c FROM Ong").fetchone()["c"]
         if existing > 0 and not force:
+            _seed_v21(conn)
             return False
 
         if force:
             for tbl in [
                 "Mural_Comentario",
+                "Mural_Curtida",
                 "Mural_Postagem",
                 "Interesse_Adocao",
                 "Vacina_Registro_Pet",
@@ -308,7 +653,9 @@ def seed_demo_data(db_path=None, force=False):
                 "Adotante",
                 "Voluntario",
                 "Doador",
+                "Usuario",
                 "Ong",
+                "Orgao_Ambiental",
                 "Relato_Saude_Emocional",
             ]:
                 conn.execute(f"DELETE FROM {tbl}")
@@ -767,4 +1114,5 @@ def seed_demo_data(db_path=None, force=False):
                 ),
             ],
         )
+        _seed_v21(conn)
         return True
